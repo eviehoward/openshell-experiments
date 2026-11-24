@@ -19,7 +19,7 @@ Exit codes:
     3  Transient failure (network, server error — safe to retry)
 
 Requires:
-    Local:  gcloud auth login --enable-gdrive-access
+    Local:  gcloud auth application-default login with Drive and Docs scopes
 """
 
 import os
@@ -32,7 +32,7 @@ import urllib.request
 from .auth import get_auth_headers
 from .errors import AgentError, AuthError, EXIT_USAGE, EXIT_PERMANENT, EXIT_TRANSIENT
 from .google_api import google_api_request
-
+from .http_errors import error_body
 
 def extract_doc_id(input_str: str) -> str:
     match = re.search(r"/d/([a-zA-Z0-9_-]+)", input_str)
@@ -40,25 +40,24 @@ def extract_doc_id(input_str: str) -> str:
         return match.group(1)
     return input_str
 
-
 def export_doc(doc_id: str, output_path: str, headers: dict) -> None:
     url = (
         f"https://www.googleapis.com/drive/v3/files/{doc_id}"
-        f"/export?mimeType=text/plain"
+        f"/export?mimeType=text/plain&supportsAllDrives=true"
     )
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             content = resp.read()
     except urllib.error.HTTPError as e:
-        body = e.read().decode()[:500]
+        body = error_body(e)
         if e.code == 404:
             raise AgentError(f"Document {doc_id} not found or not accessible.", retriable=False) from e
-        if e.code >= 500:
+        if e.code in (408, 429) or e.code >= 500:
             raise AgentError(f"Drive export error ({e.code}). Retry later.\n{body}", retriable=True) from e
         raise AgentError(f"Export failed ({e.code})\n{body}", retriable=False) from e
-    except urllib.error.URLError as e:
-        raise AgentError(f"Network error during export: {e.reason}", retriable=True) from e
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise AgentError(f"Network error during export: {getattr(e, 'reason', e)}", retriable=True) from e
 
     with open(output_path, "wb") as f:
         f.write(content)
@@ -78,6 +77,8 @@ def find_latest_notes_doc(headers: dict, meeting_name: str) -> str:
         "orderBy": "createdTime desc",
         "pageSize": 5,
         "fields": "files(id,name,createdTime)",
+        "supportsAllDrives": "true",
+        "includeItemsFromAllDrives": "true",
     })
     url = f"https://www.googleapis.com/drive/v3/files?{params}"
 
