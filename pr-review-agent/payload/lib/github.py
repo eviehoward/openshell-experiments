@@ -7,6 +7,7 @@ import time
 log = logging.getLogger("github")
 RATE_LIMIT_THRESHOLD = 100
 _RATE_LIMIT_TTL = 45  # seconds between API refreshes in the normal (above-threshold) case
+GH_TIMEOUT_SECONDS = 60
 
 _rate_limit_lock = threading.Lock()
 _rate_limit_remaining: int | None = None
@@ -14,6 +15,7 @@ _rate_limit_expires: float = 0.0
 
 
 def _gh(*args: str, input: str | None = None, **run_kwargs) -> subprocess.CompletedProcess:
+    run_kwargs.setdefault("timeout", GH_TIMEOUT_SECONDS)
     result = subprocess.run(
         ["gh", *args],
         capture_output=True, text=True,
@@ -55,16 +57,15 @@ def check_rate_limit() -> None:
 
 def list_open_prs(org: str, repo: str, ignore_drafts: bool = True) -> list[dict]:
     check_rate_limit()
-    prs = json.loads(_gh("api", f"repos/{org}/{repo}/pulls?state=open&per_page=100").stdout)
+    pages = json.loads(_gh(
+        "api", "--paginate", "--slurp", f"repos/{org}/{repo}/pulls?state=open&per_page=100"
+    ).stdout)
+    prs = [pr for page in pages for pr in page]
     if ignore_drafts:
         prs = [p for p in prs if not p.get("draft", False)]
-    if len(prs) == 100:
-        log.warning(
-            "list_open_prs: got exactly 100 PRs for %s/%s — pagination not implemented, some PRs may be missed.",
-            org, repo,
-        )
     return [
-        {"number": p["number"], "head_sha": p["head"]["sha"], "title": p["title"]}
+        {"number": p["number"], "head_sha": p["head"]["sha"], "title": p["title"],
+         "draft": p.get("draft", False)}
         for p in prs
     ]
 
@@ -83,21 +84,42 @@ def should_skip_pr(org: str, repo: str, pr_number: int, ignore_labels: list[str]
 
 def get_pr_diff(org: str, repo: str, pr_number: int) -> str:
     check_rate_limit()
-    return _gh("pr", "diff", str(pr_number), "--repo", f"{org}/{repo}").stdout
+    return _gh(
+        "api",
+        f"repos/{org}/{repo}/pulls/{pr_number}",
+        "-H", "Accept: application/vnd.github.v3.diff",
+    ).stdout
+
+
+def get_pr_metadata(org: str, repo: str, pr_number: int) -> dict:
+    check_rate_limit()
+    pr = json.loads(_gh("api", f"repos/{org}/{repo}/pulls/{pr_number}").stdout)
+    return {
+        "title": pr["title"],
+        "body": pr.get("body") or "",
+        "head_sha": pr["head"]["sha"],
+        "base_sha": pr["base"]["sha"],
+        "additions": pr["additions"],
+        "deletions": pr["deletions"],
+        "changedFiles": pr["changed_files"],
+    }
 
 
 def get_prior_reviews(org: str, repo: str, pr_number: int) -> list[dict]:
     check_rate_limit()
-    reviews = json.loads(_gh("api", f"repos/{org}/{repo}/pulls/{pr_number}/reviews").stdout)
-    return [r for r in reviews if r.get("body", "").strip()]
+    pages = json.loads(_gh(
+        "api", "--paginate", "--slurp",
+        f"repos/{org}/{repo}/pulls/{pr_number}/reviews?per_page=100",
+    ).stdout)
+    return [r for page in pages for r in page if r.get("body", "").strip()]
 
 
 def post_review(
     org: str, repo: str, pr_number: int, body: str,
-    comments: list[dict] | None = None,
+    comments: list[dict] | None = None, *, commit_id: str,
 ) -> None:
     check_rate_limit()
-    payload = {"body": body, "event": "COMMENT"}
+    payload = {"body": body, "event": "COMMENT", "commit_id": commit_id}
     if comments:
         payload["comments"] = comments
     _gh(
