@@ -1,8 +1,10 @@
 # PR Review Agent — How It Works
 
+> **Migration status:** the platform layer uses OpenShell chart `0.1.8`, Agent Sandbox `v1.0.11`, chart-managed TLS/mTLS, and no privileged SCC binding. The payload calls EnMaaS directly through OpenAI-compatible Chat Completions, and the sandbox uses attached endpoint-bearing providers with fail-closed Landlock enforcement.
+
 ## What it is
 
-A long-running Python daemon inside an OpenShell sandbox on OpenShift. It watches GitHub repos for open PRs, generates senior-engineer-level code reviews using Claude (routed through Vertex AI), and posts them back to GitHub as native GitHub Reviews with inline diff comments. No human in the loop.
+A long-running Python daemon inside an OpenShell sandbox on OpenShift. It watches GitHub repos for open PRs, generates senior-engineer-level code reviews using an EnMaaS Chat Completions model, and posts them back to GitHub as native GitHub Reviews with inline diff comments. No human in the loop.
 
 ---
 
@@ -18,17 +20,17 @@ OpenShell is the security boundary. It wraps the agent in a hardened Linux sandb
 
 | Binary | Host | What's allowed |
 |---|---|---|
-| `gh` | `api.github.com:443` | `GET /repos/**` (read PRs, diffs, reviews), `POST` to the reviews endpoint |
+| `gh` | `api.github.com:443` | `GET /user`, `/rate_limit`, `/repos/**`; `POST` PR reviews |
 | `git` | `github.com:443` | clone and fetch only — no push |
-| `opencode` | `opencode.ai:443` | telemetry (audit mode — logged but not blocked) |
+| Python/OpenAI SDK | `api.enmaas.devshift.net:443` | `POST /v1/chat/completions` |
 
-The real GitHub token never enters the sandbox. The OpenShell proxy intercepts outgoing `gh` requests and transparently substitutes the real PAT. The sandbox holds only a proxy credential. Inference works the same way: OpenCode talks to `https://inference.local/v1`, which the OpenShell gateway intercepts and routes to Vertex AI / Claude. No raw API keys inside the sandbox.
+The real GitHub token never enters the sandbox. The OpenShell proxy intercepts outgoing `gh` requests and transparently substitutes the real PAT. The EnMaaS API key is likewise provider-backed. Both endpoint-bearing provider profiles supply credential injection; the sandbox policy supplies the binary, host, method, and path allowlist without duplicating `credential_binding`, and Landlock compatibility is `hard_requirement`.
 
 ---
 
 ## Image and payload layout
 
-The Containerfile builds on UBI9 Python 3.11 and installs `git`, the `gh` CLI, and a pinned version of OpenCode. Two paths matter at runtime:
+The Containerfile builds on Python 3.11 Slim (Debian Bookworm) and installs `git`, the `gh` CLI, and the OpenAI Python SDK. Two paths matter at runtime:
 
 - `/app/payload/` — agent code (`entrypoint.py`, `review.py`, `lib/`, `prompts/`)
 - `/app/pr-review-agent/config.yaml` — baked-in config (repos to watch, review settings)
@@ -42,7 +44,7 @@ The Containerfile builds on UBI9 Python 3.11 and installs `git`, the `gh` CLI, a
 
 Runs as PID 1 in the sandbox. Startup sequence:
 
-1. Verifies `gh auth status` — exits hard if the GitHub provider isn't attached.
+1. Validates the GitHub provider with `gh api user` — exits hard if the provider isn't attached or its token is invalid.
 2. Calls `gh api user --jq .login` to resolve `BOT_LOGIN` — the authenticated GitHub identity used in the heal check.
 3. Loads `config.yaml`.
 4. Does an initial `git clone --depth=1` of every watched repo into `/sandbox/pr-review-agent/repos/`.
@@ -70,7 +72,9 @@ If all checks pass, the PR is submitted to the persistent `ThreadPoolExecutor` a
 
 ### `review.py` — per-PR review orchestration
 
-Runs as a **subprocess** of `entrypoint.py` with `start_new_session=True`, placing it in its own process group. OpenCode itself spawns background children (language servers, file watchers). Writing OpenCode's stdout/stderr to files rather than pipes ensures `proc.wait()` returns when OpenCode exits — not when every background child finally closes its inherited pipe fd. After `wait()` returns, `killpg()` reaps any lingering children.
+The EnMaaS call streams tokens back as they are generated, logging a 30-second heartbeat and completion metadata while preserving the outer retry loop.
+
+Runs as a **subprocess** of `entrypoint.py` with `start_new_session=True`, placing it in its own process group so one review cannot leak state into another. The direct Chat Completions call replaces the OpenCode child process tree; the SDK request uses the configured timeout and disables its own retries so the outer per-PR retry loop remains authoritative.
 
 **`run_review()` steps:**
 
@@ -80,7 +84,7 @@ Runs as a **subprocess** of `entrypoint.py` with `start_new_session=True`, placi
 4. Fetch prior reviews for continuity context.
 5. Fetch the PR head ref (`refs/pull/N/head`) with `git fetch --depth=1` to get `FETCH_HEAD` pointing at the exact post-PR tree.
 6. Run cross-file symbol analysis (see below).
-7. Annotate the diff and invoke OpenCode.
+7. Annotate the diff and call EnMaaS.
 8. Parse output and post the review.
 
 #### Cross-file symbol analysis
@@ -91,25 +95,27 @@ Before calling the model, the agent greps the live PR tree for usages of any pub
 - **`find_related_files()`** runs `git grep -wn {FETCH_HEAD} -- {symbol}` for each symbol, collecting `(file, line_number)` hits in files *not* in the diff. Test files are deprioritised.
 - **`_extract_snippets()`** pulls file content from the git tree, extracts ±10 lines around each match, merges nearby ranges (gap ≤ 3 lines), and caps at `max_related_lines_per_file`. A global `max_related_lines` cap (~300 lines / ~2500 tokens) is enforced across all files.
 
-The result is injected into the context file as a `## Related files` section, telling Claude exactly which external files call the changed symbols and on which lines.
+The result is injected into the context as a `## Related files` section, telling the model exactly which external files call the changed symbols and on which lines.
 
 #### Diff annotation
 
 `_process_diff()` makes a single pass over the raw unified diff. Every context and addition line gets a `[N]` prefix with its new-file line number. Deleted lines get `[---]`. This gives the model explicit line number anchors it can read directly rather than counting lines itself. The function simultaneously builds `valid_right_lines`: the set of `(file, line_number)` pairs eligible for RIGHT-side inline comments.
 
-#### OpenCode invocation
+#### EnMaaS Chat Completions invocation
+
+Responses stream back while the model generates, which avoids a long idle HTTP response and provides a 30-second request heartbeat. When EnMaaS supports usage metadata, completion logs `finish_reason` plus prompt, completion, and total token counts; if `stream_options` is unsupported, the client retries once without usage metadata.
 
 ```
-opencode run --model anthropic/claude-sonnet-4-6
+POST https://api.enmaas.devshift.net/v1/chat/completions
 ```
 
-The full prompt — instructions, context (PR description, CONTRIBUTING.md, prior reviews, cross-file snippets), and the annotated diff — is assembled in memory and written to OpenCode's stdin via a daemon thread. Using stdin rather than `-f` file attachments means all content is present in the model's initial context without requiring tool calls to read files. This also means `--auto` is not needed, keeping OpenShell's permission enforcement intact.
+The full prompt — instructions, context (PR description, CONTRIBUTING.md, prior reviews, cross-file snippets), and the annotated diff — is assembled in memory and sent as one Chat Completions user message. This keeps all content in the model's initial context without requiring tool calls to read files.
 
-`ANTHROPIC_BASE_URL=https://inference.local/v1` routes inference through the OpenShell gateway to Vertex AI. A heartbeat thread logs progress every 30 seconds. If OpenCode doesn't exit within `review_timeout_seconds`, `killpg()` kills the entire process group.
+`OPENAI_BASE_URL` defaults to `https://api.enmaas.devshift.net/v1`, and the attached provider supplies `OPENAI_API_KEY`. A heartbeat thread logs progress every 30 seconds. The request uses `review_timeout_seconds` and `max_retries=0`; failures propagate to the existing per-PR retry accounting.
 
 #### Output parsing and comment placement
 
-**`_parse_output()`** splits at the `<!-- FINDINGS` sentinel. Everything before it is the prose summary. The JSON array inside is the findings list (`file`, `line`, `severity`, `body`).
+**`_parse_output()`** splits at the `<!-- FINDINGS` sentinel. Everything before it is the review prose. The JSON array inside contains the structured inline findings.
 
 **`_split_findings()`** places each finding:
 - **Exact match** in `valid_right_lines` → inline comment at that line.
@@ -129,6 +135,12 @@ Two JSON files, both written atomically via `os.replace()` on a `.tmp` file:
 
 Both files handle migration from an older list format and silently reset on JSON corruption.
 
+### `lib/llm.py` — EnMaaS inference client
+
+The client uses Chat Completions streaming, disables SDK retries, applies `review_timeout_seconds`, and rejects empty or truncated responses.
+
+`generate_review()` constructs an OpenAI SDK client against EnMaaS, sends the assembled review prompt as one Chat Completions user message, and returns the model's text. It disables SDK-level retries, applies `review_timeout_seconds`, and rejects empty or truncated responses so the outer per-PR retry loop can handle transient failures.
+
 ### `lib/github.py` — GitHub API wrapper
 
 All GitHub calls go through `gh` CLI subprocesses. `check_rate_limit()` is called before every operation: it caches the remaining count with a 45-second TTL and is protected by a lock so concurrent threads don't each fire a subprocess — only the first caller through the lock makes the API call, the rest return immediately on the cached value.
@@ -141,12 +153,12 @@ All GitHub calls go through `gh` CLI subprocesses. `check_rate_limit()` is calle
 
 ## Review prompt (`prompts/review-system.md`)
 
-Instructs Claude to produce:
+Instructs the review model to produce:
 
 1. **Previous Review Follow-up** *(if prior reviews exist)* — explicitly states which earlier findings were addressed, partially addressed, or still open.
-2. **Summary** — what the PR does and overall assessment. Max 150 words.
+2. **PR Description** *(optional)* — a specific, actionable description gap or mismatch supported by the visible diff.
 3. **Testing Gaps** *(optional)* — prose only, for defects without a specific diff line.
-4. `<!-- FINDINGS [...] -->` — JSON array of inline findings with `file`, `line`, `severity`, `body`.
+4. `<!-- FINDINGS [...] -->` — JSON array of structured inline findings.
 
 Key model instructions:
 - Read `[N]` line numbers directly from the bracket annotation — do not count lines.
@@ -183,8 +195,8 @@ entrypoint.py: list_open_prs() detects new head_sha
           7. _extract_snippets() from git tree → related_context injected into context.md
           8. _process_diff() → annotated diff with [N] line numbers + valid_right_lines set
           9. assemble full_prompt (instructions + context + annotated diff) in memory
-         10. opencode run --model ... (stdin ← full_prompt; ANTHROPIC_BASE_URL=inference.local → OpenShell gateway → Vertex AI → Claude)
-         11. _parse_output() → prose summary + findings[]
+         10. EnMaaS Chat Completions (one user message ← full_prompt; provider-backed OPENAI_API_KEY)
+         11. _parse_output() → review prose + findings[]
          12. _split_findings() → inline comments (exact/snapped) + prose fallbacks
          13. post_review() → single GitHub Reviews API call (prose + all inline comments)
                   │

@@ -130,7 +130,7 @@ def test_list_open_prs_returns_prs():
     _reset_rate_cache()
     prs = [_make_pr(1), _make_pr(2)]
     rate_resp = _make_cp(_rate_limit_response())
-    pr_resp = _make_cp(json.dumps(prs))
+    pr_resp = _make_cp(json.dumps([prs]))
 
     with patch("github.subprocess.run", side_effect=[rate_resp, pr_resp]):
         result = gh_mod.list_open_prs("org", "repo")
@@ -144,7 +144,7 @@ def test_list_open_prs_filters_drafts_when_ignore_drafts_true():
     _reset_rate_cache()
     prs = [_make_pr(1, draft=False), _make_pr(2, draft=True)]
     rate_resp = _make_cp(_rate_limit_response())
-    pr_resp = _make_cp(json.dumps(prs))
+    pr_resp = _make_cp(json.dumps([prs]))
 
     with patch("github.subprocess.run", side_effect=[rate_resp, pr_resp]):
         result = gh_mod.list_open_prs("org", "repo", ignore_drafts=True)
@@ -157,7 +157,7 @@ def test_list_open_prs_includes_drafts_when_ignore_drafts_false():
     _reset_rate_cache()
     prs = [_make_pr(1, draft=True)]
     rate_resp = _make_cp(_rate_limit_response())
-    pr_resp = _make_cp(json.dumps(prs))
+    pr_resp = _make_cp(json.dumps([prs]))
 
     with patch("github.subprocess.run", side_effect=[rate_resp, pr_resp]):
         result = gh_mod.list_open_prs("org", "repo", ignore_drafts=False)
@@ -165,33 +165,18 @@ def test_list_open_prs_includes_drafts_when_ignore_drafts_false():
     assert len(result) == 1
 
 
-def test_list_open_prs_warns_at_100(caplog):
+def test_list_open_prs_reads_all_pages():
     _reset_rate_cache()
-    import logging
-    prs = [_make_pr(i) for i in range(100)]
+    pages = [[_make_pr(i) for i in range(100)], [_make_pr(100)]]
     rate_resp = _make_cp(_rate_limit_response())
-    pr_resp = _make_cp(json.dumps(prs))
+    pr_resp = _make_cp(json.dumps(pages))
 
-    with patch("github.subprocess.run", side_effect=[rate_resp, pr_resp]), \
-         caplog.at_level(logging.WARNING, logger="github"):
-        gh_mod.list_open_prs("org", "repo")
+    with patch("github.subprocess.run", side_effect=[rate_resp, pr_resp]) as run:
+        result = gh_mod.list_open_prs("org", "repo")
 
-    assert any("100" in msg for msg in caplog.messages)
-
-
-def test_list_open_prs_no_warning_below_100(caplog):
-    _reset_rate_cache()
-    import logging
-    prs = [_make_pr(i) for i in range(5)]
-    rate_resp = _make_cp(_rate_limit_response())
-    pr_resp = _make_cp(json.dumps(prs))
-
-    with patch("github.subprocess.run", side_effect=[rate_resp, pr_resp]), \
-         caplog.at_level(logging.WARNING, logger="github"):
-        gh_mod.list_open_prs("org", "repo")
-
-    pagination_warns = [m for m in caplog.messages if "pagination" in m.lower()]
-    assert not pagination_warns
+    assert len(result) == 101
+    assert result[-1]["number"] == 100
+    assert "--paginate" in run.call_args.args[0]
 
 
 # ── should_skip_pr ────────────────────────────────────────────────────────────
@@ -238,3 +223,42 @@ def test_should_skip_pr_no_labels_field_returns_false():
         result = gh_mod.should_skip_pr("org", "repo", 1, ignore_labels=["wip"])
 
     assert result is False
+
+
+def test_get_pr_diff_uses_rest_diff_media_type():
+    _reset_rate_cache()
+    rate_resp = _make_cp(_rate_limit_response())
+    diff_resp = _make_cp("diff --git a/foo b/foo")
+
+    with patch("github.subprocess.run", side_effect=[rate_resp, diff_resp]) as mock_run:
+        result = gh_mod.get_pr_diff("org", "repo", 1)
+
+    assert result == "diff --git a/foo b/foo"
+    assert mock_run.call_args_list[-1].args[0] == [
+        "gh", "api", "repos/org/repo/pulls/1",
+        "-H", "Accept: application/vnd.github.v3.diff",
+    ]
+
+
+def test_get_pr_metadata_normalizes_rest_fields():
+    _reset_rate_cache()
+    pr = {
+        "title": "Test PR",
+        "body": None,
+        "additions": 3,
+        "deletions": 2,
+        "changed_files": 4,
+    }
+    rate_resp = _make_cp(_rate_limit_response())
+    pr_resp = _make_cp(json.dumps(pr))
+
+    with patch("github.subprocess.run", side_effect=[rate_resp, pr_resp]):
+        result = gh_mod.get_pr_metadata("org", "repo", 1)
+
+    assert result == {
+        "title": "Test PR",
+        "body": "",
+        "additions": 3,
+        "deletions": 2,
+        "changedFiles": 4,
+    }

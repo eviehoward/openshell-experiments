@@ -55,16 +55,15 @@ def check_rate_limit() -> None:
 
 def list_open_prs(org: str, repo: str, ignore_drafts: bool = True) -> list[dict]:
     check_rate_limit()
-    prs = json.loads(_gh("api", f"repos/{org}/{repo}/pulls?state=open&per_page=100").stdout)
+    pages = json.loads(_gh(
+        "api", "--paginate", "--slurp", f"repos/{org}/{repo}/pulls?state=open&per_page=100"
+    ).stdout)
+    prs = [pr for page in pages for pr in page]
     if ignore_drafts:
         prs = [p for p in prs if not p.get("draft", False)]
-    if len(prs) == 100:
-        log.warning(
-            "list_open_prs: got exactly 100 PRs for %s/%s — pagination not implemented, some PRs may be missed.",
-            org, repo,
-        )
     return [
-        {"number": p["number"], "head_sha": p["head"]["sha"], "title": p["title"]}
+        {"number": p["number"], "head_sha": p["head"]["sha"], "title": p["title"],
+         "draft": p.get("draft", False)}
         for p in prs
     ]
 
@@ -83,7 +82,23 @@ def should_skip_pr(org: str, repo: str, pr_number: int, ignore_labels: list[str]
 
 def get_pr_diff(org: str, repo: str, pr_number: int) -> str:
     check_rate_limit()
-    return _gh("pr", "diff", str(pr_number), "--repo", f"{org}/{repo}").stdout
+    return _gh(
+        "api",
+        f"repos/{org}/{repo}/pulls/{pr_number}",
+        "-H", "Accept: application/vnd.github.v3.diff",
+    ).stdout
+
+
+def get_pr_metadata(org: str, repo: str, pr_number: int) -> dict:
+    check_rate_limit()
+    pr = json.loads(_gh("api", f"repos/{org}/{repo}/pulls/{pr_number}").stdout)
+    return {
+        "title": pr["title"],
+        "body": pr.get("body") or "",
+        "additions": pr["additions"],
+        "deletions": pr["deletions"],
+        "changedFiles": pr["changed_files"],
+    }
 
 
 def get_prior_reviews(org: str, repo: str, pr_number: int) -> list[dict]:
