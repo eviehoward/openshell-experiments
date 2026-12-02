@@ -2,12 +2,12 @@
 """Leadership Report Agent — self-contained pipeline.
 
 Fetches meeting notes from Google Drive, analyzes them via an LLM
-(vLLM / OpenAI-compatible endpoint), generates a structured leadership
+(an OpenAI-compatible endpoint), generates a structured leadership
 report, and pushes it to a Google Doc.
 
 Environment variables:
-    OPENAI_BASE_URL          Inference endpoint (default: https://inference.local/v1)
-    OPENAI_API_KEY           API key ("none" for unauthenticated vLLM)
+    OPENAI_BASE_URL          Real OpenAI-compatible inference endpoint (required)
+    OPENAI_API_KEY           API key or OpenShell provider placeholder
     MODEL_ID                 Model identifier served by the endpoint
     LEADERSHIP_DOC_ID        Google Doc ID to push the report to (required)
     GOOGLE_QUOTA_PROJECT     GCP project for API quota
@@ -34,7 +34,6 @@ from lib.push_to_gdoc import push_report
 
 NOTES_PATH = "/tmp/meeting_notes.txt"
 REPORT_PATH = "/tmp/leadership_report.json"
-
 
 def log(step: str, message: str) -> None:
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
@@ -79,7 +78,6 @@ def run() -> int:
 
     log("done", "Leadership report published successfully")
     return EXIT_OK
-
 
 def main() -> None:
     exit_code = run()
