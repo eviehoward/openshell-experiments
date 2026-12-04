@@ -1,7 +1,13 @@
 """Tests for _process_diff, _parse_output, and _split_findings in review.py."""
 import pytest
 
-from review import _process_diff, _parse_output, _split_findings
+from review import (
+    _finding_sort_key,
+    _parse_output,
+    _process_diff,
+    _render_finding,
+    _split_findings,
+)
 
 
 # ── _process_diff ─────────────────────────────────────────────────────────────
@@ -141,7 +147,9 @@ def test_process_diff_line_number_format_padded():
 
 _FINDINGS_BLOCK = (
     '<!-- FINDINGS [\n'
-    '  {"file": "src/foo.py", "line": 10, "severity": "critical", "body": "bug here"}\n'
+    '  {"file": "src/foo.py", "line": 10, "severity": "critical", "confidence": "high", '
+    '"body": "bug here", "evidence": "call omits argument", "impact": "request fails", '
+    '"fix": "pass the argument"}\n'
     '] -->'
 )
 
@@ -169,25 +177,38 @@ def test_parse_output_no_sentinel_falls_back_to_prose():
     assert findings == []
 
 
-def test_parse_output_unclosed_sentinel_falls_back():
+def test_parse_output_unclosed_sentinel_raises():
     raw = "Summary.\n<!-- FINDINGS [{bad"
-    prose, findings = _parse_output(raw)
-    assert prose == raw.strip()
-    assert findings == []
+    with pytest.raises(ValueError):
+        _parse_output(raw)
 
 
-def test_parse_output_malformed_json_falls_back():
+def test_parse_output_malformed_json_raises():
     raw = "Summary.\n<!-- FINDINGS {not an array} -->"
-    prose, findings = _parse_output(raw)
-    assert prose == raw.strip()
-    assert findings == []
+    with pytest.raises(ValueError):
+        _parse_output(raw)
 
 
-def test_parse_output_findings_not_list_falls_back():
+def test_parse_output_findings_not_list_raises():
     raw = 'Summary.\n<!-- FINDINGS {"key": "value"} -->'
-    prose, findings = _parse_output(raw)
-    assert prose == raw.strip()
-    assert findings == []
+    with pytest.raises(ValueError):
+        _parse_output(raw)
+
+
+def test_parse_output_missing_schema_field_raises():
+    raw = (
+        "Summary.\n"
+        '<!-- FINDINGS [{"file":"src/foo.py","line":10,"severity":"critical",'
+        '"confidence":"high","body":"bug"}] -->'
+    )
+    with pytest.raises(ValueError):
+        _parse_output(raw)
+
+
+def test_parse_output_invalid_confidence_raises():
+    raw = "Summary.\n" + _FINDINGS_BLOCK.replace('"high"', '"certain"')
+    with pytest.raises(ValueError):
+        _parse_output(raw)
 
 
 def test_parse_output_prose_trimmed():
@@ -201,8 +222,23 @@ def test_parse_output_prose_trimmed():
 _VALID = {("src/foo.py", 10), ("src/foo.py", 15), ("src/bar.py", 3)}
 
 
+def _finding(**overrides):
+    finding = {
+        "file": "src/foo.py",
+        "line": 10,
+        "severity": "warning",
+        "confidence": "high",
+        "body": "problem",
+        "evidence": "evidence",
+        "impact": "impact",
+        "fix": "fix",
+    }
+    finding.update(overrides)
+    return finding
+
+
 def test_split_findings_exact_match_goes_inline():
-    findings = [{"file": "src/foo.py", "line": 10, "body": "issue"}]
+    findings = [_finding()]
     inline, fallback = _split_findings(findings, _VALID)
     assert len(inline) == 1
     assert inline[0]["path"] == "src/foo.py"
@@ -212,7 +248,7 @@ def test_split_findings_exact_match_goes_inline():
 
 def test_split_findings_snap_to_nearest():
     # Line 12 is not valid; nearest valid in foo.py is 10 or 15 — 12 is closer to 10.
-    findings = [{"file": "src/foo.py", "line": 12, "body": "snapped"}]
+    findings = [_finding(line=12)]
     inline, fallback = _split_findings(findings, _VALID)
     assert len(inline) == 1
     assert inline[0]["line"] == 10
@@ -221,7 +257,7 @@ def test_split_findings_snap_to_nearest():
 def test_split_findings_snap_picks_closer_candidate():
     # Line 14 — equidistant between 10 and 15; min() picks 10 (first in sorted order).
     # Line 13 — closer to 15 (diff 2) than 10 (diff 3).
-    findings = [{"file": "src/foo.py", "line": 13, "body": "x"}]
+    findings = [_finding(line=13)]
     inline, fallback = _split_findings(findings, _VALID)
     assert inline[0]["line"] == 15
 
@@ -255,9 +291,34 @@ def test_split_findings_empty_path_falls_back():
 
 
 def test_split_findings_inline_comment_has_right_side():
-    findings = [{"file": "src/foo.py", "line": 10, "body": "issue"}]
+    findings = [_finding()]
     inline, _ = _split_findings(findings, _VALID)
     assert inline[0]["side"] == "RIGHT"
+
+
+def test_render_finding_includes_contract_fields():
+    rendered = _render_finding(_finding())
+    assert "**Warning · High confidence**" in rendered
+    assert "**Problem:** problem" in rendered
+    assert "**Evidence:** evidence" in rendered
+    assert "**Impact:** impact" in rendered
+    assert "**Fix:** fix" in rendered
+
+
+def test_findings_sort_by_severity_confidence_and_location():
+    findings = [
+        _finding(file="src/z.py", line=1, severity="critical", confidence="medium"),
+        _finding(file="src/a.py", line=2, severity="critical", confidence="high"),
+        _finding(file="src/a.py", line=1, severity="critical", confidence="high"),
+        _finding(file="src/a.py", line=1, severity="warning", confidence="high"),
+    ]
+    findings.sort(key=_finding_sort_key)
+    assert [finding["file"] for finding in findings] == [
+        "src/a.py",
+        "src/a.py",
+        "src/z.py",
+        "src/a.py",
+    ]
 
 
 def test_split_findings_empty_findings_empty_results():
@@ -268,9 +329,9 @@ def test_split_findings_empty_findings_empty_results():
 
 def test_split_findings_mixed_batch():
     findings = [
-        {"file": "src/foo.py", "line": 10, "body": "exact"},
-        {"file": "src/foo.py", "line": 11, "body": "snapped"},
-        {"file": "src/unknown.py", "line": 5, "body": "fallback"},
+        _finding(body="exact"),
+        _finding(line=11, body="snapped"),
+        _finding(file="src/unknown.py", line=5, body="fallback"),
     ]
     inline, fallback = _split_findings(findings, _VALID)
     assert len(inline) == 2

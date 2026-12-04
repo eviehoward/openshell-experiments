@@ -2,11 +2,20 @@ version: 1
 
 filesystem_policy:
   include_workdir: true
-  read_only: [/usr, /lib, /opt, /proc, /dev/urandom, /app, /etc, /var/log]
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /etc
+    - /app
+    - /opt
+    - /var/log
+    - /proc/self
+    - /dev/urandom
   read_write: [/sandbox, /tmp, /dev/null]
 
 landlock:
-  compatibility: best_effort
+  compatibility: hard_requirement
 
 process:
   run_as_user: sandbox
@@ -23,13 +32,16 @@ network_policies:
         rules:
           - allow:
               method: GET
+              path: /user
+          - allow:
+              method: GET
+              path: /rate_limit
+          - allow:
+              method: GET
               path: /repos/**
           - allow:
               method: POST
               path: /repos/*/*/pulls/*/reviews
-          - allow:
-              method: POST
-              path: /repos/*/*/pulls/*/comments
     binaries:
       - { path: /usr/bin/gh }
 
@@ -49,13 +61,18 @@ network_policies:
               path: /**/git-upload-pack
     binaries:
       - { path: /usr/bin/git }
-      - { path: /usr/libexec/git-core/git-remote-https }
+      - { path: /usr/lib/git-core/git-remote-https }
 
-  opencode_telemetry:
-    name: opencode-telemetry
+  enmaas:
+    name: enmaas-chat-completions
     endpoints:
-      - host: opencode.ai
+      - host: api.enmaas.devshift.net
         port: 443
-        enforcement: audit
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: POST
+              path: /v1/chat/completions
     binaries:
-      - { path: /usr/local/bin/opencode }
+      - { path: /usr/local/bin/python3* }

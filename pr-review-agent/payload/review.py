@@ -4,10 +4,8 @@ import json
 import logging
 import os
 import re
-import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -15,7 +13,8 @@ PAYLOAD_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(PAYLOAD_DIR, "lib"))
 
 from config import load_config
-from github import get_pr_diff, get_prior_reviews, post_review
+from github import get_pr_diff, get_pr_metadata, get_prior_reviews, post_review
+from llm import generate_review
 from repos import repo_dir as _repo_dir
 
 log = logging.getLogger(os.environ.get("REVIEW_LOG_PREFIX", "review"))
@@ -278,6 +277,9 @@ def build_context(meta: dict, repo_dir: str, prior_reviews: list[dict],
 
 _FINDINGS_SENTINEL = "<!-- FINDINGS"
 _FINDINGS_END = "-->"
+_SEVERITY_ORDER = {"critical": 0, "warning": 1, "suggestion": 2}
+_CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2}
+_DEFAULT_COMMENT_PREFIX = "> [!NOTE]\n> ### 🤖 AI PR Review"
 
 
 def _process_diff(diff: str) -> tuple[str, set[tuple[str, int]]]:
@@ -318,6 +320,60 @@ def _process_diff(diff: str) -> tuple[str, set[tuple[str, int]]]:
     return "".join(result), valid
 
 
+def _normalize_findings(findings: object) -> list[dict]:
+    """Validate and normalize the model's structured finding schema."""
+    if not isinstance(findings, list):
+        raise ValueError("FINDINGS must be a JSON array")
+
+    normalized: list[dict] = []
+    for index, finding in enumerate(findings):
+        if not isinstance(finding, dict):
+            raise ValueError(f"finding {index} must be an object")
+
+        text_fields = ("file", "severity", "confidence", "body", "evidence", "impact", "fix")
+        normalized_finding: dict[str, str | int] = {}
+        for field in text_fields:
+            value = finding.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"finding {index} field {field!r} must be a non-empty string")
+            normalized_finding[field] = value.strip()
+
+        line = finding.get("line")
+        if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+            raise ValueError(f"finding {index} field 'line' must be a positive integer")
+        normalized_finding["line"] = line
+
+        if normalized_finding["severity"] not in _SEVERITY_ORDER:
+            raise ValueError(f"finding {index} severity must be critical, warning, or suggestion")
+        if normalized_finding["confidence"] not in _CONFIDENCE_ORDER:
+            raise ValueError(f"finding {index} confidence must be high, medium, or low")
+
+        normalized.append(normalized_finding)
+
+    return normalized
+
+
+def _render_finding(finding: dict) -> str:
+    severity = str(finding["severity"]).title()
+    confidence = str(finding["confidence"]).title()
+    return (
+        f"**{severity} · {confidence} confidence**\n\n"
+        f"**Problem:** {finding['body']}\n\n"
+        f"**Evidence:** {finding['evidence']}\n\n"
+        f"**Impact:** {finding['impact']}\n\n"
+        f"**Fix:** {finding['fix']}"
+    )
+
+
+def _finding_sort_key(finding: dict) -> tuple[int, int, str, int]:
+    return (
+        _SEVERITY_ORDER[str(finding["severity"])],
+        _CONFIDENCE_ORDER[str(finding["confidence"])],
+        str(finding["file"]),
+        int(finding["line"]),
+    )
+
+
 def _parse_output(raw: str) -> tuple[str, list[dict]]:
     """Split model output into (prose_body, findings_list)."""
     if _FINDINGS_SENTINEL not in raw:
@@ -326,16 +382,9 @@ def _parse_output(raw: str) -> tuple[str, list[dict]]:
     prose, remainder = raw.split(_FINDINGS_SENTINEL, 1)
     end = remainder.find(_FINDINGS_END)
     if end == -1:
-        log.warning("FINDINGS block not closed — posting as prose.")
-        return raw.strip(), []
-    try:
-        findings = json.loads(remainder[:end].strip())
-        if not isinstance(findings, list):
-            raise ValueError("FINDINGS must be a JSON array")
-        return prose.strip(), findings
-    except (json.JSONDecodeError, ValueError) as e:
-        log.warning("Failed to parse FINDINGS JSON: %s — posting as prose.", e)
-        return raw.strip(), []
+        raise ValueError("FINDINGS block not closed")
+    findings = json.loads(remainder[:end].strip())
+    return prose.strip(), _normalize_findings(findings)
 
 
 def _split_findings(
@@ -358,60 +407,66 @@ def _split_findings(
             fallback.append(f)
             continue
         if (path, line) in valid:
-            inline.append({"path": path, "line": line, "side": "RIGHT", "body": f.get("body", "")})
+            inline.append({
+                "path": path,
+                "line": line,
+                "side": "RIGHT",
+                "body": _render_finding(f),
+            })
         elif path in valid_by_file:
             snap = min(valid_by_file[path], key=lambda ln: abs(ln - line))
             log.warning("Finding at %s:%d not in diff — snapping to line %d.", path, line, snap)
-            inline.append({"path": path, "line": snap, "side": "RIGHT", "body": f.get("body", "")})
+            inline.append({
+                "path": path,
+                "line": snap,
+                "side": "RIGHT",
+                "body": _render_finding(f),
+            })
         else:
             fallback.append(f)
     return inline, fallback
 
 
-def _killpg(pid: int, sig: signal.Signals = signal.SIGTERM) -> None:
-    """Send a signal to an entire process group; ignore 'no such process'."""
-    try:
-        os.killpg(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
+def _format_review_body(prefix: str, body: str, model: str) -> str:
+    footer = (
+        "> *This automated PR reviewer monitors the repo for new pull requests "
+        f"and reviews their diffs with `{model}`. "
+        "To trigger another review, push another commit.*"
+    )
+    return f"{prefix}\n\n{body.strip()}\n\n{footer}"
 
 
 def run_review(org: str, repo: str, pr_number: int, head_sha: str,
                payload_dir: str, config: dict) -> bool:
     review_cfg = config.get("review_settings", {})
-    model = review_cfg.get("model", "anthropic/claude-sonnet-4-6")
+    model = review_cfg.get("model", "rits/zai-org/glm-5-3")
     max_diff_lines = review_cfg.get("max_diff_lines", 8000)
     max_files = review_cfg.get("max_files_changed", 50)
     timeout = review_cfg.get("review_timeout_seconds", 600)
-    comment_prefix = review_cfg.get("comment_prefix", "**AI PR Review**")
+    comment_prefix = review_cfg.get("comment_prefix", _DEFAULT_COMMENT_PREFIX)
     max_prior_reviews = review_cfg.get("max_prior_reviews", 3)
     repos_base = os.environ.get("REPOS_BASE", "/sandbox/pr-review-agent/repos")
 
     log.info("Starting review: %s/%s#%s (%s)", org, repo, pr_number, head_sha[:8])
 
-    result = subprocess.run(
-        ["gh", "pr", "view", str(pr_number), "--repo", f"{org}/{repo}",
-         "--json", "title,body,additions,deletions,changedFiles"],
-        capture_output=True, text=True, check=True,
-    )
-    meta = json.loads(result.stdout)
+    meta = get_pr_metadata(org, repo, pr_number)
     total_lines = meta["additions"] + meta["deletions"]
     log.info("PR: \"%s\" | +%d/-%d lines | %d files",
              meta["title"], meta["additions"], meta["deletions"], meta["changedFiles"])
 
     if total_lines > max_diff_lines:
         log.warning("SKIP: diff too large (%d lines > %d)", total_lines, max_diff_lines)
-        post_review(org, repo, pr_number,
-                    f"{comment_prefix}\n\nThis PR is too large to review automatically "
-                    f"({total_lines} changed lines, limit {max_diff_lines}). "
-                    "Please break it into smaller PRs.")
+        message = (f"This PR is too large to review automatically "
+                   f"({total_lines} changed lines, limit {max_diff_lines}). "
+                   "Please break it into smaller PRs.")
+        post_review(org, repo, pr_number, _format_review_body(comment_prefix, message, model))
         return True
 
     if meta["changedFiles"] > max_files:
         log.warning("SKIP: too many files (%d > %d)", meta["changedFiles"], max_files)
-        post_review(org, repo, pr_number,
-                    f"{comment_prefix}\n\nThis PR touches too many files to review "
-                    f"automatically ({meta['changedFiles']} files, limit {max_files}).")
+        message = (f"This PR touches too many files to review automatically "
+                   f"({meta['changedFiles']} files, limit {max_files}).")
+        post_review(org, repo, pr_number, _format_review_body(comment_prefix, message, model))
         return True
 
     log.info("Fetching diff...")
@@ -474,99 +529,58 @@ def run_review(org: str, repo: str, pr_number: int, head_sha: str,
         f"{annotated_diff}"
     )
 
-    log.info("Running OpenCode (timeout %ds)...", timeout)
+    log.info(
+        "Running EnMaaS Chat Completions in streaming mode (timeout %ds, prompt %d characters)...",
+        timeout,
+        len(full_prompt),
+    )
 
-    with tempfile.TemporaryDirectory() as tmp:
-        opencode_out = os.path.join(tmp, "opencode.out")
-        opencode_err = os.path.join(tmp, "opencode.err")
+    stop_heartbeat = threading.Event()
+    start_time = time.monotonic()
 
-        # Write stdout/stderr to files rather than pipes so that proc.wait()
-        # returns when OpenCode itself exits — not when every child process it
-        # may have spawned (language servers, file watchers, etc.) also closes
-        # its copy of the inherited pipe fd.  start_new_session=True puts
-        # OpenCode in its own process group (severs /dev/tty access too) so we
-        # can reap lingering children with killpg after wait() returns.
-        try:
-            with open(opencode_out, "w") as out_fh, open(opencode_err, "w") as err_fh:
-                proc = subprocess.Popen(
-                    ["opencode", "run", "--model", model],
-                    env={**os.environ,
-                         "ANTHROPIC_BASE_URL": "https://inference.local/v1",
-                         "ANTHROPIC_API_KEY": "unused"},
-                    stdin=subprocess.PIPE,
-                    stdout=out_fh,
-                    stderr=err_fh,
-                    start_new_session=True,
-                )
-        except Exception as e:
-            log.error("OpenCode launch failed: %s", e)
-            return False
+    def _heartbeat():
+        while not stop_heartbeat.wait(30):
+            elapsed = int(time.monotonic() - start_time)
+            log.info("EnMaaS request still running... %ds elapsed.", elapsed)
 
-        # Write the full prompt to stdin in a daemon thread — the pipe buffer
-        # (~64 KB) is smaller than large diffs, so writing in the main thread
-        # before OpenCode drains it would deadlock.
-        def _write_stdin():
-            try:
-                proc.stdin.write(full_prompt.encode())
-            finally:
-                proc.stdin.close()
+    heartbeat_thread = threading.Thread(target=_heartbeat, daemon=True)
+    heartbeat_thread.start()
 
-        threading.Thread(target=_write_stdin, daemon=True).start()
+    try:
+        stdout = generate_review(full_prompt, model, timeout)
+    except Exception as e:
+        log.error("EnMaaS Chat Completions failed: %s", e)
+        return False
+    finally:
+        stop_heartbeat.set()
+        heartbeat_thread.join(timeout=1)
 
-        stop_heartbeat = threading.Event()
-        start_time = time.monotonic()
+    log.info("EnMaaS Chat Completions returned %d bytes.", len(stdout))
 
-        def _heartbeat():
-            while not stop_heartbeat.wait(30):
-                elapsed = int(time.monotonic() - start_time)
-                log.debug("OpenCode still running... %ds elapsed.", elapsed)
+    if not stdout.strip():
+        log.error("EnMaaS produced empty output.")
+        return False
 
-        threading.Thread(target=_heartbeat, daemon=True).start()
-
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            log.error("OpenCode timed out after %ds.", timeout)
-            return False
-        finally:
-            _killpg(proc.pid)  # reap any children that outlived OpenCode; SIGTERM is fine post-wait
-            stop_heartbeat.set()
-
-        with open(opencode_err) as f:
-            stderr = f.read()
-        if stderr:
-            log.debug("OpenCode stderr:\n%s", stderr)
-
-        with open(opencode_out) as f:
-            stdout = f.read()
-
-        log.info("OpenCode exited %d, output: %d bytes.", proc.returncode, len(stdout))
-        if proc.returncode != 0:
-            log.error("OpenCode failed (exit %d). Run with LOG_LEVEL=DEBUG for stderr.", proc.returncode)
-            return False
-
-        if not stdout.strip():
-            log.error("OpenCode produced empty output. Run with LOG_LEVEL=DEBUG for stderr.")
-            return False
-
+    try:
         prose, findings = _parse_output(stdout)
-        inline_comments, fallback = _split_findings(findings, valid_lines)
+    except ValueError as e:
+        log.error("Invalid review FINDINGS: %s", e)
+        return False
+    findings.sort(key=_finding_sort_key)
+    inline_comments, fallback = _split_findings(findings, valid_lines)
 
-        if fallback:
-            log.warning("%d finding(s) not in diff — appending to prose.", len(fallback))
-            prose += "\n\n**Additional findings (line not in diff):**"
-            for f in fallback:
-                sev = f.get("severity", "note").title()
-                loc = f"`{f.get('file')}:{f.get('line')}`" if f.get("file") else ""
-                prose += f"\n- **{sev}** {loc} — {f.get('body', '')}"
+    if fallback:
+        log.warning("%d finding(s) not in diff — appending to prose.", len(fallback))
+        prose += "\n\n**Additional findings (line not in diff):**"
+        for f in fallback:
+            loc = f"`{f.get('file')}:{f.get('line')}`" if f.get("file") else ""
+            prose += f"\n\n{loc}\n\n{_render_finding(f)}" if loc else f"\n\n{_render_finding(f)}"
 
-        log.info("Posting review: %d inline comment(s).", len(inline_comments))
-        review_body = f"{comment_prefix}\n\n{prose}"
-        post_review(org, repo, pr_number, review_body, inline_comments or None)
-        log.info("Review posted for %s/%s#%s.", org, repo, pr_number)
-        return True
+    log.info("Posting review: %d inline comment(s).", len(inline_comments))
+    review_body = _format_review_body(comment_prefix, prose, model)
+    post_review(org, repo, pr_number, review_body, inline_comments or None)
+    log.info("Review posted for %s/%s#%s.", org, repo, pr_number)
+    return True
 
 
 if __name__ == "__main__":

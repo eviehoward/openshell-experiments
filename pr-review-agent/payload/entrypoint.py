@@ -2,12 +2,13 @@
 """Main polling loop for the PR review agent."""
 import logging
 import os
+import json
 import signal
 import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 _log_level = getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO)
 logging.basicConfig(
@@ -55,10 +56,13 @@ def handle_signal(sig, frame):
 signal.signal(signal.SIGTERM, handle_signal)
 
 
+state_write_lock = threading.Lock()
+
+
 def run_review_subprocess(
     org: str, repo: str, pr_number: int, head_sha: str, review_timeout: int,
     log_prefix: str = "review",
-) -> bool:
+) -> bool | None:
     try:
         proc = subprocess.Popen(
             ["python3", os.path.join(PAYLOAD_DIR, "review.py"),
@@ -69,6 +73,9 @@ def run_review_subprocess(
             start_new_session=True,
             env={**os.environ, "REPOS_BASE": REPOS_BASE,
                  "REVIEW_LOG_PREFIX": log_prefix,
+                 "REVIEW_STATE_DIR": STATE_DIR,
+                 "ENMAAS_REQUESTS_PER_HOUR": str(review_cfg.get("enmaas_requests_per_hour", 10)),
+                 "ENMAAS_MAX_OUTPUT_TOKENS": str(review_cfg.get("enmaas_max_output_tokens", 4096)),
                  "LOG_LEVEL": os.environ.get("LOG_LEVEL", "INFO")},
         )
         try:
@@ -84,6 +91,8 @@ def run_review_subprocess(
                 pass
             log.error("Review subprocess timed out for %s/%s#%s.", org, repo, pr_number)
             return False
+        if proc.returncode == 75:
+            return None
         if proc.returncode != 0:
             if stderr:
                 log.error("[review stderr]\n%s", stderr)
@@ -101,11 +110,15 @@ def _review_and_record(
     log_prefix = f"{org}/{repo}#{pr_number}"
     try:
         ok = run_review_subprocess(org, repo, pr_number, head_sha, review_timeout, log_prefix)
+        if ok is None:
+            return
         if ok:
-            mark_reviewed(STATE_DIR, org, repo, pr_number, head_sha)
+            with state_write_lock:
+                mark_reviewed(STATE_DIR, org, repo, pr_number, head_sha)
             log.info("OK %s/%s#%s reviewed.", org, repo, pr_number)
         else:
-            record_failure(STATE_DIR, org, repo, pr_number, head_sha)
+            with state_write_lock:
+                record_failure(STATE_DIR, org, repo, pr_number, head_sha)
             count = get_failure_count(STATE_DIR, org, repo, pr_number, head_sha)
             log.error(
                 "ERROR %s/%s#%s: review failed. Attempt %d/%d.",
@@ -131,16 +144,32 @@ def _poll_one_repo(r: dict, review_timeout: int, max_retries: int) -> None:
         return
 
     try:
-        prs = list_open_prs(org, repo, ignore_drafts)
+        prs = list_open_prs(org, repo, ignore_drafts=False)
     except Exception as e:
         log.error("list_open_prs failed for %s/%s: %s", org, repo, e)
         return
 
-    if not prs:
-        log.info("No open PRs in %s/%s.", org, repo)
-        return
+    baseline_dir = os.path.join(STATE_DIR, "baselines", org.lower())
+    os.makedirs(baseline_dir, exist_ok=True)
+    baseline_path = os.path.join(baseline_dir, f"{repo.lower()}.json")
+    if not os.path.exists(baseline_path):
+        baseline = {} if r.get("backfill", False) else {
+            str(pr["number"]): pr["head_sha"] for pr in prs
+        }
+        with open(baseline_path + ".tmp", "w") as f:
+            json.dump(baseline, f)
+        os.replace(baseline_path + ".tmp", baseline_path)
+    with open(baseline_path) as f:
+        baseline = json.load(f)
 
     for pr in prs:
+        with in_flight_lock:
+            if len(in_flight) >= max_outstanding:
+                return
+        if ignore_drafts and pr["draft"]:
+            continue
+        if not r.get("backfill", False) and baseline.get(str(pr["number"])) == pr["head_sha"]:
+            continue
         pr_number = pr["number"]
         head_sha = pr["head_sha"]
         pr_title = pr["title"]
@@ -180,7 +209,8 @@ def _poll_one_repo(r: dict, review_timeout: int, max_retries: int) -> None:
                         "SKIP %s/%s#%s: agent review already posted at %s — healing state.",
                         org, repo, pr_number, head_sha[:8],
                     )
-                    mark_reviewed(STATE_DIR, org, repo, pr_number, head_sha)
+                    with state_write_lock:
+                        mark_reviewed(STATE_DIR, org, repo, pr_number, head_sha)
                     continue
             except Exception as e:
                 log.warning("Prior review check failed for %s/%s#%s: %s — proceeding.",
@@ -208,15 +238,6 @@ os.makedirs(REPOS_BASE, exist_ok=True)
 
 log.info("PR Review Agent starting.")
 
-auth_check = subprocess.run(["gh", "auth", "status"], capture_output=True)
-if auth_check.returncode != 0:
-    log.error(
-        "gh auth failed. Ensure the GitHub provider is attached to this sandbox.\n%s",
-        auth_check.stderr.decode(errors="replace"),
-    )
-    sys.exit(1)
-log.info("GitHub auth: OK")
-
 try:
     _whoami = subprocess.run(
         ["gh", "api", "user", "--jq", ".login"],
@@ -225,8 +246,14 @@ try:
     BOT_LOGIN: str | None = _whoami.stdout.strip()
     log.info("GitHub identity: @%s", BOT_LOGIN)
 except Exception as _e:
-    log.warning("Could not resolve GitHub identity: %s — heal check will skip all reviews.", _e)
-    BOT_LOGIN = None
+    detail = str(_e)
+    if isinstance(_e, subprocess.CalledProcessError) and _e.stderr:
+        detail += f"\n{_e.stderr.strip()}"
+    log.error(
+        "GitHub provider validation failed. Ensure github-pr-reviewer is attached and its token is valid.\n%s",
+        detail,
+    )
+    sys.exit(1)
 
 try:
     config = load_config(CONFIG_FALLBACK)
@@ -237,7 +264,8 @@ except (ValueError, FileNotFoundError) as e:
 repos = config.get("repos", [])
 polling_interval = config.get("polling_interval_seconds", 120)
 review_cfg = config.get("review_settings", {})
-max_concurrent = review_cfg.get("max_concurrent_reviews", 5)
+max_concurrent = review_cfg.get("max_concurrent_reviews", 3)
+max_outstanding = max_concurrent + review_cfg.get("max_queued_reviews", 3)
 
 executor = ThreadPoolExecutor(max_workers=max_concurrent)
 
@@ -252,6 +280,7 @@ for r in repos:
 
 log.info("Starting polling loop (interval: %ds).", polling_interval)
 
+poll_iteration = 0
 while True:
     try:
         with open(HEARTBEAT_FILE, "w") as f:
@@ -270,21 +299,17 @@ while True:
     review_timeout = review_cfg.get("review_timeout_seconds", 600)
     max_retries = review_cfg.get("max_retries", 3)
 
-    # Fan out polling across repos in parallel so a slow git fetch on one repo
-    # doesn't delay the others.  Each repo is independent; shared state
-    # (in_flight, _heal_checked, executor) is already protected or benign-racy.
-    with ThreadPoolExecutor(max_workers=len(repos) or 1) as poll_pool:
-        poll_futures = {
-            poll_pool.submit(_poll_one_repo, r, review_timeout, max_retries): r
-            for r in repos
-        }
-        for fut in as_completed(poll_futures):
-            r = poll_futures[fut]
+    # Rotate admission priority each poll so a busy repo cannot own every slot.
+    if repos:
+        offset = poll_iteration % len(repos)
+        for r in repos[offset:] + repos[:offset]:
             try:
-                fut.result()
-            except Exception as e:
-                log.error("Unexpected error polling %s/%s: %s", r["org"], r["repo"], e)
+                _poll_one_repo(r, review_timeout, max_retries)
+            except Exception:
+                log.exception("Unexpected error polling %s/%s.", r["org"], r["repo"])
+    poll_iteration += 1
 
-    cleanup(STATE_DIR, days=30)
+    with state_write_lock:
+        cleanup(STATE_DIR, days=30)
     log.info("Cycle complete. Sleeping %ds...", polling_interval)
     time.sleep(polling_interval)

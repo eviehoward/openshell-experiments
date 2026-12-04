@@ -1,0 +1,32 @@
+id: pr-review-enmaas
+display_name: PR Review EnMaaS
+description: OpenAI-compatible EnMaaS endpoint for the PR Review Agent
+category: inference
+inference_capable: true
+
+credentials:
+  - name: api_key
+    description: EnMaaS API key
+    env_vars: [OPENAI_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+
+discovery:
+  credentials: [api_key]
+
+endpoints:
+  - host: api.enmaas.devshift.net
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    rules:
+      - allow:
+          method: POST
+          path: /v1/chat/completions
+
+binaries:
+  - /app/.venv/bin/python*
+  - /usr/bin/python*
+  - /usr/local/bin/python*
+  - /opt/app-root/bin/python*

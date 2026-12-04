@@ -1,31 +1,28 @@
-FROM registry.access.redhat.com/ubi9/python-311:latest
+FROM python:3.11-slim-bookworm
+
+ARG GH_CLI_VERSION=2.106.0
 
 USER root
 
 # OpenShell policy.yaml requires run_as_user: sandbox / run_as_group: sandbox
 RUN groupadd -r sandbox && useradd -r -g sandbox -d /sandbox sandbox
 
-# git
-RUN dnf install -y git && dnf clean all
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git \
+    && rm -rf /var/lib/apt/lists/*
 
-# gh CLI — via GitHub's RPM repo
-RUN curl -fsSL https://cli.github.com/packages/rpm/gh-cli.repo \
-      -o /etc/yum.repos.d/github-cli.repo \
-    && dnf install -y gh \
-    && dnf clean all
-
-# opencode — pin version for reproducible builds
-ARG OPENCODE_VERSION=1.17.13
-RUN curl -fsSL \
-      "https://github.com/sst/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
-      -o /tmp/opencode.tar.gz \
-    && tar -xzf /tmp/opencode.tar.gz -C /tmp \
-    && mv /tmp/opencode /usr/local/bin/opencode \
-    && chmod +x /usr/local/bin/opencode \
-    && rm /tmp/opencode.tar.gz
+# gh CLI — pinned release tarball; the Debian base has no gh package
+RUN dpkg_arch="$(dpkg --print-architecture)" \
+    && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/gh_${GH_CLI_VERSION}_linux_${dpkg_arch}.tar.gz" \
+      -o /tmp/gh.tar.gz \
+    && tar -xzf /tmp/gh.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/gh_${GH_CLI_VERSION}_linux_${dpkg_arch}/bin/gh" /usr/bin/gh \
+    && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_CLI_VERSION}_linux_${dpkg_arch}"
 
 # Python dependencies
-RUN pip3 install --no-cache-dir pyyaml
+COPY payload/requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
 
 # /sandbox is volume-mounted by OpenShell at runtime — files placed there in the
 # image are hidden. Use /app for code, which is unaffected by the mount.

@@ -2,9 +2,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 NAMESPACE="${OPENSHELL_NAMESPACE:-openshell}"
 FULL=false
+AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.11}"
 
 for arg in "$@"; do
   [[ "${arg}" == "--full" ]] && FULL=true
@@ -31,35 +31,29 @@ echo ""
 read -r -p "Continue? (y/N) " reply
 [[ "${reply}" =~ ^[Yy]$ ]] || { log_info "Teardown cancelled"; exit 0; }
 
-log_step "Deleting sandbox..."
-openshell sandbox delete pr-reviewer 2>/dev/null && log_info "Sandbox deleted" || log_info "No sandbox found"
-
-log_step "Deleting providers..."
-openshell provider delete vertex-pr-reviewer 2>/dev/null && log_info "Vertex AI provider deleted" || true
-openshell provider delete github-pr-reviewer 2>/dev/null && log_info "GitHub provider deleted" || true
-
 if [[ "${FULL}" == "true" ]]; then
+  log_step "Uninstalling the OpenShell Helm release..."
+  helm uninstall openshell --namespace "${NAMESPACE}" --ignore-not-found
+
+  oc delete clusterrole openshell-gateway --ignore-not-found=true
+  oc delete clusterrolebinding openshell-gateway openshell-sandbox-privileged --ignore-not-found=true
+
   log_step "Deleting openshell namespace (cascades to all resources)..."
   oc delete namespace "${NAMESPACE}" --ignore-not-found=true
 
-  log_step "Deleting cluster-scoped RBAC..."
-  oc delete clusterrole openshell-gateway --ignore-not-found=true
-  oc delete clusterrolebinding openshell-gateway --ignore-not-found=true
-  oc delete clusterrolebinding openshell-sandbox-privileged --ignore-not-found=true
-
   read -r -p "Remove Agent Sandbox controller? (y/N) " reply
   if [[ "${reply}" =~ ^[Yy]$ ]]; then
-    AGENT_SANDBOX_VERSION="v0.4.6"
-    oc delete -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/manifest.yaml" \
+    oc delete -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox.yaml" \
       --ignore-not-found=true
     log_info "Agent Sandbox controller removed"
   fi
-
-  read -r -p "Remove generated certificates from ${PROJECT_DIR}/certs? (y/N) " reply
-  if [[ "${reply}" =~ ^[Yy]$ ]]; then
-    rm -rf "${PROJECT_DIR}/certs"
-    log_info "Certificates removed"
-  fi
+else
+  # OpenShell 0.1.8+ delete requests allow missing resources and report each outcome.
+  log_step "Deleting sandbox..."
+  bash "${SCRIPT_DIR}/gateway-cli.sh" sandbox delete pr-reviewer
+  log_step "Deleting providers..."
+  bash "${SCRIPT_DIR}/gateway-cli.sh" provider delete pr-review-enmaas
+  bash "${SCRIPT_DIR}/gateway-cli.sh" provider delete github-pr-reviewer
 fi
 
 log_info "Teardown complete."
