@@ -1,7 +1,9 @@
 """Tests for symbol extraction and snippet helpers in review.py."""
+import subprocess
+
 import pytest
 
-from review import extract_changed_symbols, _merge_ranges, _extract_snippets
+from review import build_related_context, extract_changed_symbols, _merge_ranges, _extract_snippets
 
 
 # ── extract_changed_symbols ───────────────────────────────────────────────────
@@ -161,6 +163,27 @@ def test_unknown_extension_yields_no_symbols():
     assert extract_changed_symbols(diff) == []
 
 
+def test_related_context_finds_callers_in_the_reviewed_commit(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    (tmp_path / "caller.py").write_text("from mod import old_name\nold_name()\n")
+    (tmp_path / "mod.py").write_text("def new_name(): pass\n# formerly old_name\n")
+    git("add", "caller.py", "mod.py")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "PR head")
+    head_sha = git("rev-parse", "HEAD")
+    (tmp_path / "caller.py").write_text("from mod import new_name\nnew_name()\n")
+    diff = _diff_for("mod.py", "-def old_name(): pass", "+def new_name(): pass")
+
+    context = build_related_context(diff, str(tmp_path), head_sha, {})
+
+    assert "caller.py (lines 1–2)" in context
+    assert "2 | old_name()" in context
+    assert "mod.py (lines" not in context
+
+
 # ── _merge_ranges ─────────────────────────────────────────────────────────────
 
 def test_merge_ranges_empty():
@@ -212,6 +235,14 @@ def test_extract_snippets_basic():
     ranges, snippet = _extract_snippets(_LINES, [10], context=2, max_lines=30)
     assert (8, 12) in ranges
     assert "line 10" in snippet
+
+
+def test_extract_snippets_truncates_oversized_lines():
+    ranges, snippet = _extract_snippets(["x" * 524288, "normal source"], [1], context=1)
+    assert ranges == [(1, 2)]
+    assert len(snippet) < 600
+    assert "line truncated" in snippet
+    assert "normal source" in snippet
 
 
 def test_extract_snippets_line_numbers_in_output():

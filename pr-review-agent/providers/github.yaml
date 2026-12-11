@@ -1,0 +1,15 @@
+id: github-pr-reviewer
+display_name: PR Review GitHub
+description: GitHub API and git provider for the PR Review Agent
+category: source_control
+
+credentials:
+  - name: token
+    description: GitHub access token
+    env_vars: [GITHUB_TOKEN, GH_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+
+discovery:
+  credentials: [token]
