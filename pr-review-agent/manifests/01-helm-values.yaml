@@ -1,0 +1,24 @@
+# OpenShift-specific Helm overrides for OpenShell v0.1.8+.
+#
+# OpenShift assigns UIDs via the namespace annotation range and enforces its
+# own fsGroup policy. Nulling these values prevents the chart from emitting
+# pod security contexts that conflict with the namespace SCC.
+
+server:
+  logLevel: info
+
+# Keep the chart's secure schema-v2 defaults: TLS, mTLS, and authenticated
+# gateway users. The shared workspace lets the persistent PR reviewer use
+# provider profiles configured by an operator.
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    workspace_mode: shared
+
+pkiInitJob:
+  enabled: true
+
+podSecurityContext:
+  fsGroup: null
+
+securityContext:
+  runAsUser: null

@@ -2,13 +2,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-NAMESPACE="${OPENSHELL_NAMESPACE:-openshell}"
-FULL=false
-
-for arg in "$@"; do
-  [[ "${arg}" == "--full" ]] && FULL=true
-done
+if [[ $# -ne 0 ]]; then
+  echo "Usage: bash ${SCRIPT_DIR}/teardown.sh (shared OpenShell infrastructure is not removed)" >&2
+  exit 1
+fi
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -22,44 +19,41 @@ log_step() { echo -e "${BLUE}==>${NC} $*"; }
 echo "=========================================="
 echo "  PR Review Agent — Teardown"
 echo "=========================================="
-if [[ "${FULL}" == "true" ]]; then
-  log_warn "Full teardown: will delete namespace and all cluster resources"
-else
-  log_warn "Default teardown: deletes sandbox and providers only"
-fi
+log_warn "Deletes the PR reviewer sandbox (including its review state) and its providers."
 echo ""
 read -r -p "Continue? (y/N) " reply
 [[ "${reply}" =~ ^[Yy]$ ]] || { log_info "Teardown cancelled"; exit 0; }
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required to check sandbox deletion." >&2
+  exit 1
+fi
+
+# OpenShell 0.1.8+ delete requests allow missing resources and report each outcome.
 log_step "Deleting sandbox..."
-openshell sandbox delete pr-reviewer 2>/dev/null && log_info "Sandbox deleted" || log_info "No sandbox found"
-
+bash "${SCRIPT_DIR}/gateway-cli.sh" sandbox delete pr-reviewer
+for ((attempt = 1; attempt <= 30; attempt++)); do
+  sandbox_status="$(python3 "${SCRIPT_DIR}/sandbox-exists.py" "${SCRIPT_DIR}/gateway-cli.sh" pr-reviewer)"
+  if [[ "${sandbox_status}" == absent ]]; then
+    break
+  fi
+  if (( attempt == 30 )); then
+    echo "Timed out waiting for pr-reviewer sandbox deletion." >&2
+    exit 1
+  fi
+  sleep 2
+done
 log_step "Deleting providers..."
-openshell provider delete vertex-pr-reviewer 2>/dev/null && log_info "Vertex AI provider deleted" || true
-openshell provider delete github-pr-reviewer 2>/dev/null && log_info "GitHub provider deleted" || true
-
-if [[ "${FULL}" == "true" ]]; then
-  log_step "Deleting openshell namespace (cascades to all resources)..."
-  oc delete namespace "${NAMESPACE}" --ignore-not-found=true
-
-  log_step "Deleting cluster-scoped RBAC..."
-  oc delete clusterrole openshell-gateway --ignore-not-found=true
-  oc delete clusterrolebinding openshell-gateway --ignore-not-found=true
-  oc delete clusterrolebinding openshell-sandbox-privileged --ignore-not-found=true
-
-  read -r -p "Remove Agent Sandbox controller? (y/N) " reply
-  if [[ "${reply}" =~ ^[Yy]$ ]]; then
-    AGENT_SANDBOX_VERSION="v0.4.6"
-    oc delete -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/manifest.yaml" \
-      --ignore-not-found=true
-    log_info "Agent Sandbox controller removed"
+provider_delete_failed=false
+for provider in pr-review-enmaas github-pr-reviewer; do
+  if ! bash "${SCRIPT_DIR}/gateway-cli.sh" provider delete "${provider}"; then
+    log_warn "Failed to delete provider ${provider}."
+    provider_delete_failed=true
   fi
-
-  read -r -p "Remove generated certificates from ${PROJECT_DIR}/certs? (y/N) " reply
-  if [[ "${reply}" =~ ^[Yy]$ ]]; then
-    rm -rf "${PROJECT_DIR}/certs"
-    log_info "Certificates removed"
-  fi
+done
+if [[ "${provider_delete_failed}" == "true" ]]; then
+  echo "Provider teardown incomplete; retry after resolving the errors above." >&2
+  exit 1
 fi
 
 log_info "Teardown complete."
