@@ -24,17 +24,23 @@ Exit codes:
     3  Transient failure (network, server error — safe to retry)
 
 Requires:
-    Local:  gcloud auth login --enable-gdrive-access
+    Local:  gcloud auth application-default login with Drive and Docs scopes
 """
 
 import json
 import os
 import sys
+import time
+import uuid
 
 from .auth import get_auth_headers
 from .errors import AgentError, AuthError, EXIT_USAGE, EXIT_PERMANENT, EXIT_TRANSIENT
 from .google_api import google_api_request
 from .report import validate_report
+
+
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
 
 
 def _get_doc_id() -> str:
@@ -48,10 +54,8 @@ def _get_doc_id() -> str:
     return doc_id
 
 
-def find_insert_index(headers: dict, doc_id: str) -> int:
-    """Find the index right after the 'Purpose of the document' block."""
-    url = f"https://docs.googleapis.com/v1/documents/{doc_id}"
-    doc = google_api_request("GET", url, headers)
+def _find_insert_index(doc: dict) -> int:
+    """Find the end of the marker paragraph, before its final newline."""
     for elem in doc["body"]["content"]:
         if "paragraph" not in elem:
             continue
@@ -59,19 +63,20 @@ def find_insert_index(headers: dict, doc_id: str) -> int:
         for el in elem["paragraph"].get("elements", []):
             text += el.get("textRun", {}).get("content", "")
         if "please add the current date" in text.lower():
-            end = elem["endIndex"]
-            next_elem_end = end
-            for e2 in doc["body"]["content"]:
-                if e2.get("startIndex", 0) == end:
-                    next_elem_end = e2.get("endIndex", end)
-                    break
-            return next_elem_end
+            # Inserting before the newline also works when this is the last
+            # paragraph in the document, and never skips an existing report.
+            return elem["endIndex"] - 1
 
     raise AgentError(
         "Could not find insertion point in document. "
-        "The 'Purpose of the document' block may have been removed or changed.",
+        "Add a paragraph containing 'Please add the current date' to the output document.",
         retriable=False,
     )
+
+
+def find_insert_index(headers: dict, doc_id: str) -> int:
+    url = f"https://docs.googleapis.com/v1/documents/{doc_id}"
+    return _find_insert_index(google_api_request("GET", url, headers))
 
 
 def build_requests(report: dict, insert_index: int) -> list:
@@ -79,18 +84,21 @@ def build_requests(report: dict, insert_index: int) -> list:
     blank = "\n"
     summary_line = report["summary"].strip() + "\n"
 
-    full_text = date_line + blank + summary_line
+    # The first newline ends the marker paragraph; the second leaves a blank
+    # line before the new report. The marker's original newline separates this
+    # entry from whatever follows it.
+    prefix = "\n\n"
+    full_text = prefix + date_line + blank + summary_line
     for b in report["bullets"]:
         full_text += b["label"] + b["text"]
-    full_text += "\n\n\n"
 
     reqs = [{"insertText": {"location": {"index": insert_index}, "text": full_text}}]
 
-    pos = insert_index
-    pos += len(date_line) + len(blank)
+    pos = insert_index + _utf16_length(prefix)
+    pos += _utf16_length(date_line) + _utf16_length(blank)
 
     summary_start = pos
-    summary_end = pos + len(summary_line)
+    summary_end = pos + _utf16_length(summary_line)
     pos = summary_end
 
     bold_ranges = []
@@ -98,9 +106,11 @@ def build_requests(report: dict, insert_index: int) -> list:
     for b in report["bullets"]:
         label = b["label"]
         text = b["text"]
-        bold_ranges.append((pos, pos + len(label)))
-        bullet_ranges.append((pos, pos + len(label) + len(text)))
-        pos += len(label) + len(text)
+        label_length = _utf16_length(label)
+        text_length = _utf16_length(text)
+        bold_ranges.append((pos, pos + label_length))
+        bullet_ranges.append((pos, pos + label_length + text_length))
+        pos += label_length + text_length
 
     for bs, be in bold_ranges:
         reqs.append({
@@ -154,11 +164,54 @@ def push_report(report: dict) -> None:
     doc_id = _get_doc_id()
     validate_report(report)
     headers = get_auth_headers()
-    insert_index = find_insert_index(headers, doc_id)
+    doc_url = f"https://docs.googleapis.com/v1/documents/{doc_id}"
+    doc = google_api_request("GET", doc_url, headers)
+    revision = doc.get("revisionId")
+    if not revision:
+        raise AgentError("Google Doc has no revision ID; cannot safely publish.", retriable=False)
+    insert_index = _find_insert_index(doc)
     reqs = build_requests(report, insert_index)
 
-    url = f"https://docs.googleapis.com/v1/documents/{doc_id}:batchUpdate"
-    google_api_request("POST", url, headers, {"requests": reqs})
+    # This marker is created atomically with the text and is invisible in the
+    # document. The revision precondition prevents two in-flight attempts from
+    # both committing, including when the first response is lost.
+    marker = f"leadership-report-{uuid.uuid4().hex}"
+    reqs.insert(1, {"createNamedRange": {
+        "name": marker,
+        "range": {"startIndex": insert_index + 2, "endIndex": insert_index + 2 + _utf16_length(report["date"])},
+    }})
+    body = {"requests": reqs, "writeControl": {"requiredRevisionId": revision}}
+    url = f"{doc_url}:batchUpdate"
+    for attempt in range(2):
+        try:
+            google_api_request("POST", url, headers, body)
+            break
+        except AgentError as error:
+            # Even an invalid response or HTTP 5xx can follow a committed write.
+            try:
+                current = google_api_request("GET", doc_url, headers)
+            except AgentError as check_error:
+                raise AgentError(
+                    f"Publish outcome unknown; inspect the Google Doc before retrying. Marker: {marker}",
+                    retriable=False,
+                ) from check_error
+            if marker in current.get("namedRanges", {}):
+                break
+            if attempt == 0 and error.retriable and current.get("revisionId") == revision:
+                time.sleep(30)
+                continue
+            raise AgentError(
+                f"Publish outcome unknown or rejected; inspect the Google Doc before retrying. "
+                f"Marker: {marker}. Original error: {error}", retriable=False,
+            ) from error
+    # Remove only this publish's marker once the write is confirmed.
+    # A cleanup failure must never cause the report to be published again.
+    try:
+        google_api_request("POST", url, headers, {
+            "requests": [{"deleteNamedRange": {"name": marker}}],
+        })
+    except AgentError as error:
+        print(f"Could not remove publish marker {marker}: {error}", file=sys.stderr)
     print(f"PUSH_OK: Report for {report['date']} added to doc {doc_id}.")
 
 

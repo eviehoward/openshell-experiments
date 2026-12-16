@@ -1,11 +1,13 @@
-"""Shared Google OAuth2 authentication.
+"""Shared Google authentication.
 
-In Kubernetes/sandboxed environments: reads individual credential values from
-environment variables and exchanges for an access token.
+In OpenShell sandboxes: uses the gateway-injected GCP provider placeholder.
 
-Locally: falls back to `gcloud auth print-access-token`.
+Outside OpenShell: refreshes an OAuth token from environment variables, then
+falls back to `gcloud auth application-default print-access-token`.
 
 Environment variables:
+    GCP_DRIVE_DOCS_ACCESS_TOKEN
+                             Gateway-injected Drive/Docs access-token placeholder
     GOOGLE_CLIENT_ID         OAuth2 client ID
     GOOGLE_CLIENT_SECRET     OAuth2 client secret
     GOOGLE_REFRESH_TOKEN     OAuth2 refresh token
@@ -21,12 +23,18 @@ import urllib.parse
 import urllib.request
 
 from .errors import AuthError, EXIT_PERMANENT, EXIT_TRANSIENT
+from .http_errors import error_body
 
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+REQUEST_TIMEOUT_SECONDS = 30
 
 
 def get_token() -> str:
     """Return a valid Google OAuth2 access token."""
+    provider_token = os.environ.get("GCP_DRIVE_DOCS_ACCESS_TOKEN")
+    if provider_token:
+        return provider_token
+
     client_id = os.environ.get("GOOGLE_CLIENT_ID")
     client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
     refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN")
@@ -57,11 +65,19 @@ def _token_from_env(client_id: str, client_secret: str, refresh_token: str) -> s
     })
 
     try:
-        with urllib.request.urlopen(req) as resp:
-            result = json.loads(resp.read().decode())
-            return result["access_token"]
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+            raw_response = resp.read()
+        try:
+            result = json.loads(raw_response.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AuthError("Token endpoint returned invalid JSON.", retriable=False) from exc
+        if not isinstance(result, dict):
+            raise AuthError("Token endpoint returned an unexpected JSON value.", retriable=False)
+        if not isinstance(result.get("access_token"), str) or not result["access_token"]:
+            raise AuthError("Token endpoint response did not include an access token.", retriable=False)
+        return result["access_token"]
     except urllib.error.HTTPError as e:
-        body = e.read().decode()[:500]
+        body = error_body(e)
         if e.code == 400 and "invalid_grant" in body:
             raise AuthError(
                 f"Refresh token expired or revoked. Re-authenticate and update the secret.\n{body}",
@@ -72,15 +88,15 @@ def _token_from_env(client_id: str, client_secret: str, refresh_token: str) -> s
                 f"Invalid client credentials (client_id/client_secret mismatch).\n{body}",
                 retriable=False,
             ) from e
-        if e.code >= 500:
+        if e.code in (408, 429) or e.code >= 500:
             raise AuthError(
-                f"Google token endpoint unavailable ({e.code}). Retry later.\n{body}",
+                f"Google token endpoint transient error ({e.code}). Retry later.\n{body}",
                 retriable=True,
             ) from e
         raise AuthError(f"Token refresh failed ({e.code}): {body}", retriable=False) from e
-    except urllib.error.URLError as e:
+    except (urllib.error.URLError, TimeoutError) as e:
         raise AuthError(
-            f"Network error reaching token endpoint: {e.reason}",
+            f"Network error reaching token endpoint: {getattr(e, 'reason', e)}",
             retriable=True,
         ) from e
 
@@ -88,12 +104,15 @@ def _token_from_env(client_id: str, client_secret: str, refresh_token: str) -> s
 def _token_from_gcloud() -> str:
     try:
         result = subprocess.run(
-            ["gcloud", "auth", "print-access-token"],
+            ["gcloud", "auth", "application-default", "print-access-token"],
             capture_output=True, text=True, check=True, timeout=30,
         )
         return result.stdout.strip()
     except FileNotFoundError:
-        raise AuthError("gcloud CLI not found. Install it or set GOOGLE_CREDENTIALS_FILE.", retriable=False)
+        raise AuthError(
+            "gcloud CLI not found. Configure the OpenShell provider or install gcloud for local testing.",
+            retriable=False,
+        )
     except subprocess.TimeoutExpired:
         raise AuthError("gcloud auth timed out after 30s.", retriable=True)
     except subprocess.CalledProcessError as e:
